@@ -399,6 +399,32 @@ Going from a version to its record is therefore always possible. Any client can 
 
 `dct:replaces` is the cross-record counterpart of `sioc:previous_version`: both point from the newer resource to the older one. Acceptance is decided by the signing DID, not by the PDS, which only hosts the repo and is shared by unrelated accounts.
 
+### 6.8 Version streams (LDES)
+
+_Draft, added 2026-11-26. The mapping below follows from §6.7; the choices it still needs are listed in Q14. Background and sources: `research/federated-query-and-ldes.md`._
+
+A broker MAY publish the versions it sees as a Linked Data Event Stream (LDES 1.0.0). An LDES is an append-only collection of immutable members, published as linked pages that clients can follow and replay. The stream is another representation of the broker's data, like the JSON-LD and HTML views (§6.4): the records stay the source of truth, and the broker stays the place where they are named and dereferenced. What the stream adds is replication. Anyone can follow it to build an index (for instance a SPARQL store) without subscribing to the ATProto firehose, and the version archive of §6.7 becomes the same stream, kept without retention limits.
+
+**Members are versions.** Each member is a version IRI of §6.7, `‹lod-base›/at/‹did›/‹nsid›/‹rkey›/‹cid›#it`. It is immutable and contains a content hash, as LDES expects of member IRIs. The stream declares `ldes:versionOfPath dct:isVersionOf`, the same property that §6.7 already emits, and the one the LDES specification uses in its own example. The member's content uses the version IRI as its subject, as §6.7 already requires for archived versions. A client that materializes the stream (replaces each version by the entity it is a version of, keeping the latest) gets the broker's current view of each record. The member's quads SHOULD be put in a named graph named by the version IRI, so that nested nodes travel with it.
+
+**Mapping from the firehose.** A broker that subscribes to the firehose (or to Jetstream) for its subspace can map each repo commit directly:
+
+| Firehose | Stream |
+| --- | --- |
+| op with `action` `create` or `update` and a `cid` | member: the version IRI built from `repo`, `path` and `cid` |
+| op with `action` `delete` | member: a tombstone (Q14) |
+| op `prev` | `sioc:previous_version` → the version IRI built from `prev` |
+| commit | transaction (`ldes:transactionPath`) |
+| `#sync`, `#account` (deactivated, deleted, taken down) | tombstones or a new snapshot for the affected records (Q14) |
+
+The `sioc:previous_version` taken from `op.prev` is a protocol fact. It is stronger than the one built from a record's own `previousVersionCid` (§3 rule 9), and needs no field in the lexicon.
+
+**Views and retention.** A broker without an archive MAY publish a view that keeps only the latest version of each record (`ldes:versionAmount 1`), plus tombstones for a limited time. A version archive publishes the same stream with no retention policy. Its history starts when it starts recording (`ldes:startingFrom`): no relay or Jetstream instance keeps past record versions. Memento TimeMaps for a record (§6.7) can be generated from the same log. One stream per authority subspace is the simplest choice. Collections (§6.1) can be separate views.
+
+**Indexes and federated queries.** An index built from the stream is a materialization of broker output. Its answers SHOULD link back to the broker's documents (`sioc:link`), and keep the provenance of §6.4 item 3. A query engine can then combine the index (as a SPARQL endpoint) with link traversal over other brokers' documents, including non-ATProto sources (§8). Engines such as Comunica do not yet know that an index replicates a set of documents, so the delegation has to be written in the query (`SERVICE`) or in the choice of sources.
+
+**Other transports.** Brokers for other transports (§8) can publish a stream of the same shape, if their source has a change feed.
+
 ## 7. Client conformance levels
 
 All three levels MUST obtain the same graph for a record, with the same IRIs, apart from what the broker adds (§6.4 items 3–5). This equivalence is the main interoperability test for implementations.
@@ -462,6 +488,12 @@ LinkML annotations would carry what only the lexicon needs: which classes are re
 - **Q11. Validating broker output.** Broker output should be validated against the shapes; how is still to be decided. Validators could remove the broker's additions before applying the closed shapes, or the shapes could allow them (e.g. through `sh:ignoredProperties`). Version nodes carry only `dct:isVersionOf`, `atp:cid` and possibly `sioc:previous_version`, so shapes must not require record content on them. Current leaning: `sh:ignoredProperties` for `atp:cid`; whether and how version nodes are typed is still open. Validation is also where the lexical form of numbers stored as strings is checked (§3 rule 10), since lexicons cannot express it. Unpinned references are reported as warnings (`sh:severity sh:Warning`), not violations. In the Linked Data view, only an unpinned `at://` target carries `owl:sameAs` (a pinned one is a version node, and other targets have none), so for each reference property P a shape `[ sh:path ( P owl:sameAs ) ; sh:maxCount 0 ; sh:severity sh:Warning ]` flags exactly the unpinned references to ATProto records. These shapes can be generated with the lexicon (§10). Note that a SHACL report with only warnings still has `sh:conforms false`, so tools have to filter results by severity.
 - **Q12. Version syntax upstream.** Should the community propose an `at://` syntax for a record version, so that version IRIs need not be HTTPS-only?
 - **Q13. Replacement proposals.** Where `proposedReplacementOf` lives (Discourse Graphs base vocabulary, MIRA, or the community vocabulary of Q1), and whether a proposal can become accepted when the owner of the replaced record acknowledges it, e.g. with `dct:isReplacedBy`.
+- **Q14. Version streams (§6.8).** Choices still open, each with a current suggestion:
+  - _Create, update and delete._ LDES marks them with `rdf:type` by default. Typing version nodes `as:Create` or `as:Update` would interact with how version nodes are typed (Q11) and with `rdfs:range` inference (§6.7). Suggestion: `ldes:versionCreatePath atp:action` (and the same for update and delete), with values `atp:create`, `atp:update`, `atp:delete` mirroring the firehose `action`.
+  - _Tombstones._ A delete has no new CID, so it has no version IRI. Suggestion: `‹lod-base›/at/‹did›/‹nsid›/‹rkey›/‹prev-cid›#deleted`, with `dct:isVersionOf` → the record, `atp:action atp:delete` and `sioc:previous_version` → the deleted version. The fourth path segment is still a CID (§6.7), and the record answers `410 Gone`. Account events (`#account`) need either one tombstone per record or an account-level tombstone.
+  - _Reverts._ A record that goes from A to B and back to A reuses A's version IRI, and LDES clients skip a member IRI they have already emitted. Either accept this (version A did exist, and the stream says when it first appeared), or make members events (e.g. `…/‹cid›#rev-‹rev›`) that point to versions. The second option breaks the direct materialization described in §6.8.
+  - _Ordering._ The firehose `time` is a non-authoritative estimate, and `rev` is ordered only within one repo. Suggestion: `ldes:timestampPath` = the broker's receive time, `ldes:versionTimestampPath` = the commit time decoded from the `rev` TID (the "datetime of a version" of §6.7), `ldes:versionSequencePath` = `rev`. Still to check: that string comparison of TIDs matches their order.
+  - _Inline text items._ §6.5 names them `‹record›#‹field›`, an IRI shared by all versions of the record, so an archived version would make stale statements about the current item. Suggestion: name them `‹version›#‹field›` inside version members, and `‹record›#‹field›` only in the current view. This also applies to archived versions served under §6.7.
 
 ## 12. Adoption path and effort
 
@@ -476,6 +508,7 @@ MIRA intends to be the first adopter, with `science.mira.*`. Rough effort, in pe
 | Broker for one subspace: JSON-LD/HTML, content negotiation, equivalence tests (§6) | per authority, MIRA first | 2–3      |
 | Broker index for backlinks and derived edges                                       | per authority             | 3–6      |
 | Version archive ("history server") behind the version URLs (§6.7), optional        | per authority or shared   | 2–4      |
+| Version stream (LDES) from the broker, and an index that follows it (§6.8), optional | per authority, index shared | 2–3    |
 | Profile and broker support for another transport (§8)                              | per transport             | 2–4 each |
 
 The first four rows are shared by all adopters. A minimal MIRA deployment (rows 1–5, plus basic backlinks) is roughly 12–19 person-weeks. Calendar time will likely depend more on reaching agreement on §3–6 than on the code.
@@ -490,4 +523,6 @@ The first four rows are shared by all adopters. A minimal MIRA deployment (rows 
 - LinkML (<https://linkml.io/>)
 - HTTP Framework for Time-Based Access to Resource States — Memento, RFC 7089 (<https://www.rfc-editor.org/rfc/rfc7089>)
 - w3id.org permanent identifiers (<https://w3id.org/>)
+- Linked Data Event Streams (LDES) 1.0.0, SEMIC (<https://w3id.org/ldes/specification>)
+- Comunica link-traversal query processing (<https://github.com/comunica/comunica-feature-link-traversal/>), and Taelman & Verborgh, ISWC 2023 (<https://comunica.github.io/Article-ISWC2023-SolidQuery/>)
 - IPFS HTTP gateway path conventions, as a precedent for per-protocol brokers (<https://specs.ipfs.tech/http-gateways/>)
